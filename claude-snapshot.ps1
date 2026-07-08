@@ -1,19 +1,21 @@
 # claude-snapshot.ps1
 # 把"当前开着的 Claude 交互会话"快照到 claude-open-snapshot.json。
 # 由后台计划任务每隔几分钟自动调用，也可手动运行当作"冻结当前会话"。
-# 设计：只在确实有会话时才写文件；全部关闭时不覆盖，从而保留"最后一次开着的那一组"。
 #
-# v2（2026-06-23）：主数据源改为【claude 进程命令行里的 --resume <id>】，
-# 因为后台标签页常常迟迟不写 ~/.claude/sessions/<pid>.json（ConPTY 延迟），
-# 只靠注册表会漏掉它们 → 崩溃/重启后丢失。命令行能立刻拿到 sessionId。
-# 注册表仍用于：补 cwd、以及捕获"新开(无 --resume)"的会话。
+# 关键设计：
+# - 只在确实有会话时才写；全部关闭时不覆盖，从而保留"最后一次开着的那一组"。
+# - v2: 主数据源是 claude.exe 命令行里的 --resume <id>，不是只读 ~/.claude/sessions/<pid>.json。
+#   后台 WT 标签页常常迟迟不写 sessions 注册文件；命令行能立刻抓到 sessionId。
+# - v3: 写入前保留历史快照；如果新快照比旧快照明显缩水，只写 candidate，不覆盖主快照。
 
 $ErrorActionPreference = 'SilentlyContinue'
 $snapshotPath = Join-Path $env:USERPROFILE 'claude-open-snapshot.json'
+$candidatePath = Join-Path $env:USERPROFILE 'claude-open-snapshot.candidate.json'
+$historyDir   = Join-Path $env:USERPROFILE 'claude-open-snapshots'
 $projRoot     = Join-Path $env:USERPROFILE '.claude\projects'
 $sessDir      = Join-Path $env:USERPROFILE '.claude\sessions'
 
-# 1) 注册表 map: pid -> 记录（用于补 cwd / 新开会话）
+# 注册表 map: pid -> 记录（用于补 cwd / 新开会话）
 $regByPid = @{}
 if (Test-Path $sessDir) {
   foreach ($f in Get-ChildItem $sessDir -Filter *.json) {
@@ -33,24 +35,25 @@ function Get-SessionCwd($sid) {
     $n = 0
     foreach ($l in [System.IO.File]::ReadLines($file.FullName)) {
       if (++$n -gt 80) { break }
-      if ($l -match '"cwd"\s*:\s*"([^"]+)"') { $cwd = $matches[1] -replace '\\\\', '\'; break }
+      if ($l -match '"cwd"\s*:\s*"([^"]+)"') {
+        $cwd = $matches[1] -replace '\\\\', '\'
+        break
+      }
     }
   }
   $cwdCache[$sid] = $cwd
   return $cwd
 }
 
-# 2) 遍历存活的 claude 进程
+# 遍历存活的 claude 进程
 $seen = @{}
 $open = foreach ($p in Get-CimInstance Win32_Process -Filter "Name='claude.exe'" -ErrorAction SilentlyContinue) {
   $sid = $null; $cwd = $null
   if ($p.CommandLine -and $p.CommandLine -match '--resume\s+([0-9a-fA-F-]{36})') {
-    # 来自 --resume 的标签页：命令行直接给出 sessionId
     $sid = $matches[1]
     $reg = $regByPid[[int]$p.ProcessId]
     $cwd = if ($reg -and $reg.cwd) { $reg.cwd } else { Get-SessionCwd $sid }
   } else {
-    # 新开会话（无 --resume）：只能靠注册表，且要求交互式 CLI
     $reg = $regByPid[[int]$p.ProcessId]
     if ($reg -and $reg.sessionId -and $reg.kind -eq 'interactive' -and $reg.entrypoint -eq 'cli') {
       $sid = $reg.sessionId; $cwd = $reg.cwd
@@ -70,4 +73,31 @@ $payload = [ordered]@{
   count    = $open.Count
   sessions = $open
 }
-$payload | ConvertTo-Json -Depth 5 | Set-Content -Path $snapshotPath -Encoding UTF8
+$json = $payload | ConvertTo-Json -Depth 5
+
+# v3: 历史快照 + 缩水保护
+$old = $null
+if (Test-Path $snapshotPath) {
+  try { $old = Get-Content $snapshotPath -Raw | ConvertFrom-Json } catch { $old = $null }
+}
+
+if ($old -and $old.count) {
+  $oldCount = [int]$old.count
+  $newCount = [int]$open.Count
+  $drop = $oldCount - $newCount
+  $ratio = if ($oldCount -gt 0) { $newCount / $oldCount } else { 1 }
+
+  # 明显缩水：例如 23 -> 14。不要把不完整状态写成新真相。
+  if ($drop -ge 3 -and $ratio -lt 0.85) {
+    $json | Set-Content -Path $candidatePath -Encoding UTF8
+    exit 0
+  }
+
+  New-Item -ItemType Directory -Force -Path $historyDir | Out-Null
+  $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+  $backup = Join-Path $historyDir ("$stamp-count$oldCount.json")
+  Copy-Item $snapshotPath $backup -Force
+}
+
+$json | Set-Content -Path $snapshotPath -Encoding UTF8
+Remove-Item $candidatePath -Force -ErrorAction SilentlyContinue
